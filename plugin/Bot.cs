@@ -123,6 +123,7 @@ namespace ValheimBot
             if (P == null) throw new Fail("not in a world yet");
             if (cmd == "nearby") return Nearby(a);
             if (cmd == "info") return Info();
+            if (cmd == "ahead") return Ahead(a);
             if (cmd == "terrain") return Terrain(a);
             if (cmd == "map") return Map(a);
             if (cmd == "say") { Say(a).MoveNext(); return new { ok = true }; } // не прерывает текущее действие
@@ -151,7 +152,7 @@ namespace ValheimBot
         {
             if (stack.Count == 0) return;
             stack.Clear();
-            defending = escaping = false; buildPos = null;
+            defending = escaping = false; buildPos = null; ahead.Clear();
             if (InventoryGui.IsVisible()) InventoryGui.instance.Hide();
             if (P) Look(LevelWith(P.m_eye.position + P.m_lookDir));
             status = s; detail = d; actionEnd = Time.time;

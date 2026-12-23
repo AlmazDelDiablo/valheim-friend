@@ -81,6 +81,12 @@ namespace ValheimBot
                 yield return Walk(() => at, () => Flat(at - P.transform.position) < 1.5f, 25);
                 throw new Fail($"left the building because of smoke, hp {P.GetHealth():0}; the smoke needs a way out before going back in");
             }
+            // Стоя в костре или на мебели, пути не найти: идём к двери напрямик.
+            if (ClosedDoor(8) is Door exit && exit)
+            {
+                yield return PassDoor(exit);
+                if (!Cover.IsUnderRoof(P.GetCenterPoint())) throw new Fail($"left the building because of smoke, hp {P.GetHealth():0}; the smoke needs a way out before going back in");
+            }
             throw new Fail($"smoke is hurting me and I see no way out, hp {P.GetHealth():0}");
         }
 

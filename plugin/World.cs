@@ -33,7 +33,7 @@ namespace ValheimBot
 
         object State()
         {
-            var act = new { name = action, status, detail, seconds = R((stack.Count > 0 ? Time.time : actionEnd) - actionStart), defending };
+            var act = new { name = action, status, detail, seconds = R((stack.Count > 0 ? Time.time : actionEnd) - actionStart), defending, ahead = P && ahead.Count > 0 ? ahead.Select(Tell).ToArray() : null };
             var env = EnvMan.instance;
             if (P == null) return new { ok = true, ready = false, where = FejdStartup.instance ? "main menu" : "loading or respawning", chat, action = act };
             return new

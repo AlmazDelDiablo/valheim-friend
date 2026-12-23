@@ -100,9 +100,10 @@ namespace ValheimBot
         }
 
         // Закрытая дверь для навмеша — стена. Ищем ту, через которую путь до цели короче всего.
-        static (Door door, Vector3 front)? DoorOnWay(Vector3 from, Vector3 to)
+        static (Door door, Vector3 front)? DoorOnWay(Vector3 from, Vector3 to, float shortest = float.MaxValue, float within = 2)
         {
-            (Door, Vector3)? best = null; float shortest = float.MaxValue;
+            (Door, Vector3)? best = null;
+            if (shortest < Flat(to - from)) return null; // короче прямой не бывает
             var path = new List<Vector3>();
             foreach (var door in Around(40).Select(g => g.GetComponent<Door>()).Where(d => d && d.m_nview.GetZDO().GetInt(ZDOVars.s_state) == 0))
                 foreach (var side in new[] { door.transform.forward * 1.3f, door.transform.forward * -1.3f })
@@ -110,7 +111,7 @@ namespace ValheimBot
                     var c = door.transform.position; c.y -= 0.9f; // у двери точка отсчёта в середине высоты
                     if (!Reaches(from, c + side, path, 1.2f)) continue;
                     float length = Length(path);
-                    if (length > shortest || !Reaches(c - side, to, path)) continue;
+                    if (length > shortest || !Reaches(c - side, to, path, within)) continue;
                     length += Length(path);
                     if (length < shortest) { shortest = length; best = (door, c + side); }
                 }
@@ -120,24 +121,23 @@ namespace ValheimBot
         IEnumerator Walk(Func<Vector3> goal, Func<bool> there, float timeout = 60, bool nearestIsFine = false)
         {
             var path = new List<Vector3>();
-            int i = 0, stuck = 0, doors = 0;
+            int i = 0, stuck = 0, doors = 0, shore = 0;
             float end = Time.time + timeout, replan = 0, check = Time.time + 0.75f, side = 0, sideUntil = 0;
             var mark = P.transform.position;
-            bool running = false;
             while (!there())
             {
                 var pos = P.transform.position;
                 if (Time.time > end) throw new Fail($"did not arrive in {timeout:0} s, now at {pos}");
                 if (P.IsEncumbered() && P.GetStamina() < 5) throw new Fail("overloaded: too heavy to walk, put something away");
-                if (Time.time > replan)
+                if (Time.time > replan + (P.IsOnGround() || P.IsSwimming() ? 0 : 2)) // в прыжке путь не пересматриваем
                 {
                     replan = Time.time + 2;
-                    var g = goal();
-                    var way = g - pos; way.y = 0;
-                    // Навмеш строится только по загруженной местности, поэтому дальний путь идём отрезками.
-                    if (way.magnitude > 40) { g = pos + way.normalized * 40; g.y = ZoneSystem.instance.GetGroundHeight(g); }
+                    var g = Leg(pos, goal());
                     var agent = P.IsSwimming() ? Pathfinding.AgentType.Humanoid : Pathfinding.AgentType.HumanoidAvoidWater;
-                    if (!P.IsSwimming() && doors < 6 && !Reaches(pos, g, path) && DoorOnWay(pos, g) is (Door way1, Vector3 front))
+                    bool reached = Reaches(pos, g, path);
+                    // Через дверь, если иначе никак или крюк большой. Из-под крыши выходим, даже если дальше путь виден не до конца.
+                    if (!P.IsSwimming() && doors < 6 && (DoorOnWay(pos, g, reached ? Length(path) - 15 : float.MaxValue)
+                        ?? (reached || !P.InShelter() ? null : DoorOnWay(pos, g, within: 20))) is (Door way1, Vector3 front))
                     {
                         doors++;
                         yield return Walk(() => front, () => Flat(front - P.transform.position) < 0.8f, 40);
@@ -146,6 +146,7 @@ namespace ValheimBot
                         continue;
                     }
                     if (!Pathfinding.instance.GetPath(pos, g, path, agent)) { path.Clear(); path.Add(g); replan = Time.time + 0.5f; }
+                    if (P.IsSwimming()) ahead.Clear(); else ahead = Foresee(pos, path, g);
                     i = 0;
                 }
                 while (i < path.Count - 1 && Flat(path[i] - pos) < 0.7f) i++;
@@ -154,9 +155,10 @@ namespace ValheimBot
                 next.y = pos.y + 1.6f;
                 Look(next);
                 move = Vector3.forward;
-                run = Flat(goal() - pos) > 6 && P.GetStamina() > P.GetMaxStamina() * (doing == "gather" ? 0.6f : running ? 0.1f : 0.4f); // для работы бережём силы
-                running = run;
-                if (DeepWaterAhead()) { stuck++; if (stuck > 60) throw new Fail($"deep water ahead at {pos}, go around"); }
+                run = Flat(goal() - pos) > 6 && Sprint(wary || doing == "gather" ? 0.5f : 0.25f);
+                Leap();
+                MindTheDrop();
+                if (DeepWaterAhead()) { shore++; if (shore > 60) throw new Fail($"deep water ahead at {pos}, go around"); }
 
                 if (Time.time > check)
                 {
@@ -282,36 +284,43 @@ namespace ValheimBot
 
         static float Reach(ItemDrop.ItemData w) => Mathf.Max(1, w.m_shared.m_attack.m_attackRange - 0.4f);
 
-        void Swing()
+        void Swing(float keep = 0)
         {
-            if (!P.InAttack() && P.GetStamina() > P.GetCurrentWeapon().m_shared.m_attack.m_attackStamina) attack = true;
+            if (!P.InAttack() && P.GetStamina() > P.GetCurrentWeapon().m_shared.m_attack.m_attackStamina + keep * P.GetMaxStamina()) attack = true;
         }
 
-        IEnumerator Fight(Character e)
+        IEnumerator Fight(Character target)
         {
-            string who = Name(e.gameObject);
+            string who = Name(target.gameObject);
             float end = Time.time + 60;
-            while (e && !e.IsDead())
+            bool tired = false;
+            while (target && !target.IsDead())
             {
                 if (Time.time > end) throw new Fail("could not finish " + who + " in 60 s");
-                if (P.GetHealthPercentage() < 0.3f) { yield return Flee(); throw new Fail($"retreated from {who}, hp {P.GetHealth():0}"); }
-                var w = BestTool(e.m_damageModifiers, 0) ?? throw new Fail("no weapon works against " + who);
+                if (defending && Dist(target.gameObject) > 15) yield break; // отбились, гнаться за отступившим незачем
+                var e = Threats(5).OrderByDescending(t => t.InAttack()).FirstOrDefault() ?? target; // сначала тот, кто замахнулся, потом ближайший
+                // Против двоих уходим раньше: следующий размен ударами может стать последним.
+                if (P.GetHealthPercentage() < 0.3f * Mathf.Clamp(Threats(8).Count(), 1, 2)) { yield return Flee(); throw new Fail($"retreated from {who}, hp {P.GetHealth():0}"); }
+                var w = BestTool(e.m_damageModifiers, 0) ?? throw new Fail("no weapon works against " + Name(e.gameObject));
                 if (P.GetCurrentWeapon() != w) yield return Wield(w);
                 var shield = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_itemType == ItemDrop.ItemData.ItemType.Shield && i.m_durability > 0);
                 if (shield != null && !shield.m_equipped && !w.IsTwoHanded()) yield return Equip(shield);
-                if (!e) break;
+                if (!e) continue;
 
                 float d = Dist(e.gameObject);
                 if (d > 8)
                 {
-                    yield return Walk(() => e ? e.transform.position : P.transform.position, () => !e || e.IsDead() || Dist(e.gameObject) < 6 || Time.time > end);
+                    yield return Walk(() => e ? e.transform.position : P.transform.position, () => !e || e.IsDead() || Dist(e.gameObject) < 6 || Time.time > end || Threats(5).Any() || defending && Dist(e.gameObject) > 15);
                     continue;
                 }
                 Look(e.GetCenterPoint());
+                // Не бьём до полного изнеможения: силы нужны на блок. Выдохлись — держимся на расстоянии, пока не восстановимся.
+                tired = P.GetStamina() < (tired ? 0.45f * P.GetMaxStamina() : w.m_shared.m_attack.m_attackStamina + 10);
                 bool incoming = e.InAttack() && d < 5 && !P.InAttack();
                 if (incoming && e.GetMaxHealth() > 300 && P.GetStamina() > 30) { move = Vector3.right; dodge = true; }
                 else if (incoming && P.GetStamina() > 10) block = true;
-                else if (incoming || P.GetStamina() < 8 && d < 4) move = Vector3.back;
+                else if (incoming || tired && d < 4) move = Vector3.back;
+                else if (tired) move = Vector3.zero;
                 else if (d > Reach(w)) { move = Vector3.forward; run = d > 4 && P.GetStamina() > 20; }
                 else Swing();
                 yield return null;
@@ -321,15 +330,33 @@ namespace ValheimBot
 
         IEnumerator Flee()
         {
+            float turn = 0;
+            var course = Vector3.zero;
             for (float end = Time.time + 20; Time.time < end;)
             {
                 var foes = Threats(25).ToList();
                 if (foes.Count == 0) yield break;
                 var away = foes.Aggregate(Vector3.zero, (s, f) => s + (P.transform.position - f.transform.position).normalized);
-                Look(P.m_eye.position + new Vector3(away.x, 0, away.z));
+                if (Time.time > turn)
+                {
+                    turn = Time.time + 0.5f;
+                    float open = -1;
+                    // Бежим туда, где дальше всего нет помех: прямо от врагов, а если там тупик, то наискосок.
+                    foreach (var angle in new[] { 0, 30, -30, 60, -60, 90, -90 })
+                    {
+                        var dir = Quaternion.Euler(0, angle, 0) * new Vector3(away.x, 0, away.z).normalized;
+                        var found = Scan(P.transform.position, new List<Vector3> { P.transform.position + dir * 12 }, 12, out _);
+                        float free = found.FirstOrDefault(h => h.Stops)?.Dist ?? 12;
+                        if (free <= open) continue;
+                        open = free; course = dir; ahead = found;
+                        if (free >= 12) break;
+                    }
+                }
+                Look(P.m_eye.position + course);
                 move = Vector3.forward;
-                run = P.GetStamina() > 2;
-                if (Time.time % 2 < 0.02f) jump = true; // камни и пни на пути
+                run = Sprint(0.05f);
+                Leap();
+                if (ahead.Any(h => h.Stops) && Time.time % 2 < 0.02f) jump = true; // свободной стороны нет, пробуем перескочить
                 yield return null;
             }
         }
@@ -446,7 +473,7 @@ namespace ValheimBot
                     var top = g.GetComponentInChildren<Collider>() is Collider body && body ? body.bounds.max.y - 0.1f : float.MaxValue; // пень ниже замаха
                     var trunk = g.transform.position; trunk.y = Mathf.Min(trunk.y + 0.8f, top);
                     Look(close ? trunk : Closest(g, P.GetCenterPoint()));
-                    Swing();
+                    Swing(0.25f); // запас на случай врага
                     if (attack && w.m_shared.m_useDurability && Time.time - lastSwing > 1) { lastSwing = Time.time; misses++; }
                 }
                 yield return null;
