@@ -124,9 +124,14 @@ namespace ValheimBot
             int i = 0, stuck = 0, doors = 0, shore = 0;
             float end = Time.time + timeout, replan = 0, check = Time.time + 0.75f, side = 0, sideUntil = 0;
             var mark = P.transform.position;
+            var camp = mark; float campSince = Time.time, tick = Time.time;
             while (!there())
             {
                 var pos = P.transform.position;
+                // Прыжки у стены выглядят как движение, поэтому отдельно следим, что за 10 секунд ушли хотя бы на 3 метра.
+                if (Flat(pos - camp) > 3 || Time.time - tick > 1) { camp = pos; campSince = Time.time; }
+                tick = Time.time;
+                if (Time.time - campSince > 10) throw new Fail($"no progress for 10 s at {pos}, {Flat(goal() - pos):0} m from the goal: no way in from here");
                 if (Time.time > end) throw new Fail($"did not arrive in {timeout:0} s, now at {pos}");
                 if (P.IsEncumbered() && P.GetStamina() < 5) throw new Fail("overloaded: too heavy to walk, put something away");
                 if (Time.time > replan + (P.IsOnGround() || P.IsSwimming() ? 0 : 2)) // в прыжке путь не пересматриваем
@@ -584,7 +589,7 @@ namespace ValheimBot
         // ---------- стройка ----------
 
         Vector3? buildPos, placedAt;
-        bool buildExact;
+        bool buildExact, buildSnap;
 
         bool BuildRay(out Vector3 point, out Vector3 normal, out Piece piece, out Heightmap heightmap)
         {
@@ -608,7 +613,7 @@ namespace ValheimBot
             if (!ghost || !buildExact || P.m_placementStatus != Player.PlacementStatus.Valid && P.m_placementStatus != Player.PlacementStatus.BlockedbyPlayer) return;
             ghost.transform.position = buildPos.Value;
             var near = new List<Piece>();
-            if (P.FindClosestSnapPoints(ghost.transform, 0.5f, out var mine, out var other, near))
+            if (buildSnap && P.FindClosestSnapPoints(ghost.transform, 0.5f, out var mine, out var other, near))
                 ghost.transform.position += other.position - mine.position;
             var piece = ghost.GetComponent<Piece>();
             P.m_placementStatus = P.IsOverlappingOtherPiece(ghost.transform.position, ghost.transform.rotation, ghost.name, near, piece.m_allowRotatedOverlap) ? Player.PlacementStatus.MoreSpace
@@ -622,7 +627,7 @@ namespace ValheimBot
             var wear = g.GetComponent<WearNTear>();
             if (!piece || !wear || !piece.m_canBeRemoved) throw new Fail(Name(g) + " cannot be taken apart");
             if (!piece.IsCreator()) throw new Fail(Name(g) + " was not built by this character");
-            var hammer = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_buildPieces && i.m_shared.m_buildPieces.m_canRemovePieces) ?? throw new Fail("no hammer");
+            var hammer = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_buildPieces && i.m_shared.m_buildPieces.m_canRemovePieces && i.m_durability > 0) ?? throw new Fail("no working hammer");
             Func<bool> near = () => !g || Dist(g) < P.m_maxPlaceDistance - 1;
             if (!near()) yield return Walk(() => g ? g.transform.position : P.transform.position, near);
             if (!hammer.m_equipped) yield return Equip(hammer);
@@ -644,10 +649,10 @@ namespace ValheimBot
             if (name == "piece_repair") throw new Fail("use repair id= or repair radius=");
             var pos = new Vector3(Num(a, "x"), (float?)a["y"] ?? P.transform.position.y, Num(a, "z"));
             float rot = (float?)a["rot"] ?? 0;
-            var hammer = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_buildPieces
-                && i.m_shared.m_buildPieces.m_pieces.Any(x => x.name == name)) ?? throw new Fail("no tool that builds " + name);
+            var hammer = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_buildPieces && i.m_durability > 0
+                && i.m_shared.m_buildPieces.m_pieces.Any(x => x.name == name)) ?? throw new Fail("no working tool that builds " + name);
 
-            yield return Walk(() => pos, () => Flat(pos - P.transform.position) < 3.5f);
+            yield return Walk(() => pos, () => Flat(pos - P.transform.position) < 3.5f || Vector3.Distance(P.m_eye.position, pos) < P.m_maxPlaceDistance);
             if (!hammer.m_equipped) yield return Equip(hammer);
             for (float t = Time.time + 2; Flat(pos - P.transform.position) < 2f && Time.time < t;)
             {
@@ -663,7 +668,7 @@ namespace ValheimBot
             float need = P.GetRightItem().m_shared.m_attack.m_attackStamina;
             for (float t = Time.time + 15; P.GetStamina() < need + 1 && Time.time < t;) yield return null;
 
-            buildPos = pos; buildExact = a["y"] != null; placedAt = null;
+            buildPos = pos; buildExact = a["y"] != null; buildSnap = (bool?)a["snap"] != false; placedAt = null;
             P.m_placeRotation = Mathf.RoundToInt(rot / P.m_placeRotationDegrees);
             float begin = Time.time;
             for (int tries = 0; placedAt == null && tries < 3; tries++)

@@ -182,16 +182,29 @@ namespace ValheimBot
             }).ToArray()
         };
 
+        // Габариты заготовки относительно её точки отсчёта, без поворота.
+        static object Extent(GameObject prefab)
+        {
+            var all = prefab.GetComponentsInChildren<MeshFilter>().Where(f => f.sharedMesh).SelectMany(f => Enumerable.Range(0, 8).Select(k =>
+            {
+                var b = f.sharedMesh.bounds;
+                return prefab.transform.InverseTransformPoint(f.transform.TransformPoint(b.center + Vector3.Scale(b.extents, new Vector3((k & 1) * 2 - 1, (k & 2) - 1, (k & 4) / 2 - 1))));
+            })).ToList();
+            return all.Count == 0 ? null : new { min = V(all.Aggregate(Vector3.Min)), max = V(all.Aggregate(Vector3.Max)) };
+        }
+
         // Точки крепления нужны модели, чтобы состыковать детали.
         object Pieces(JObject a)
         {
-            var table = P.GetInventory().GetAllItems().Select(i => i.m_shared.m_buildPieces).FirstOrDefault(t => t) ?? throw new Fail("no hammer in the inventory");
+            var tables = P.GetInventory().GetAllItems().Select(i => i.m_shared.m_buildPieces).Where(t => t).Distinct().ToList();
+            if (tables.Count == 0) throw new Fail("no hammer in the inventory");
+            bool all = ZoneSystem.instance.GetGlobalKey(GlobalKeys.AllPiecesUnlocked);
             var one = (string)a["piece"];
             return new
             {
                 ok = true,
-                pieces = table.m_pieces.Select(g => g.GetComponent<Piece>())
-                    .Where(p => p && p.m_enabled && !p.m_repairPiece && P.m_knownRecipes.Contains(p.m_name) && (one == null || p.name == one))
+                pieces = tables.SelectMany(t => t.m_pieces).Select(g => g.GetComponent<Piece>())
+                    .Where(p => p && p.m_enabled && !p.m_repairPiece && (all || P.m_knownRecipes.Contains(p.m_name)) && (one == null || p.name == one))
                     .Select(p =>
                     {
                         var snaps = new List<Transform>();
@@ -200,7 +213,8 @@ namespace ValheimBot
                         {
                             piece = p.name, needs = Requirements(p.m_resources),
                             station = p.m_craftingStation ? Name(p.m_craftingStation.gameObject) : null,
-                            snapPoints = one != null ? snaps.Select(s => V(s.localPosition)).ToArray() : null
+                            snapPoints = one != null ? snaps.Select(s => V(s.localPosition)).ToArray() : null,
+                            bounds = one != null ? Extent(p.gameObject) : null, onlyOnGround = p.m_groundOnly ? true : (bool?)null, notOnWood = p.m_notOnWood ? true : (bool?)null
                         };
                     }).ToArray()
             };

@@ -235,7 +235,8 @@ namespace ValheimBot
             }
         }
 
-        // VALHEIM_BOT_START=Имя:Мир — войти в локальный мир локальным персонажем, создав их при первом запуске.
+        // VALHEIM_BOT_START=Имя:Мир[:Пресет[:Ключ…]] — войти в локальный мир локальным персонажем, создав их при первом запуске.
+        // Пресет — настройка нового мира из меню игры, например Hammer. Ключи — дополнительные настройки мира, например AllPiecesUnlocked.
         IEnumerator AutoStart(FejdStartup m)
         {
             var spec = Environment.GetEnvironmentVariable("VALHEIM_BOT_START");
@@ -262,10 +263,22 @@ namespace ValheimBot
                 m.m_newWorldSeed.text = World.GenerateSeed();
                 m.OnNewWorldDone(true);
                 yield return new WaitForSeconds(1);
+                if (spec.Split(':').Length > 2)
+                {
+                    if (!Enum.TryParse<WorldPresets>(spec.Split(':')[2], true, out var preset)) { Logger.LogError("autostart: unknown world preset"); yield break; }
+                    m.UpdateWorldList(true);
+                    m.m_world = m.FindWorld(where);
+                    m.OnServerOptions();
+                    if (UnifiedPopup.IsVisible()) UnifiedPopup.Pop();
+                    m.m_serverOptions.OnPresetButton(ServerOptionsGUI.m_presets.First(b => b.m_preset == preset));
+                    m.OnServerOptionsDone();
+                }
             }
             m.UpdateWorldList(true);
             m.m_world = m.FindWorld(where);
             if (m.m_world == null) { Logger.LogError("autostart: world not found"); yield break; }
+            foreach (var key in spec.Split(':').Skip(3).Select(k => k.ToLower()).Where(k => !m.m_world.m_startingGlobalKeys.Contains(k)))
+                m.m_world.m_startingGlobalKeys.Add(key);
             m.m_openServerToggle.isOn = false;
             m.m_publicServerToggle.isOn = false;
             m.OnWorldStart();
