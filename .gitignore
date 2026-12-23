@@ -2,6 +2,7 @@ bin/
 obj/
 /logs/
 /notes.md
+/players.txt
 __pycache__/
 /idea-v1.md
 .claude/settings.local.json

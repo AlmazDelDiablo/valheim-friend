@@ -16,12 +16,15 @@ namespace ValheimBot
             switch (cmd)
             {
                 case "goto": return Goto(a);
-                case "gather": return Gather(Need(a, "item"), (int?)a["count"] ?? 1, Mathf.Clamp((float?)a["radius"] ?? 50, 1, 60));
+                case "gather": return Gather(Need(a, "item"), (int?)a["count"] ?? 1, Mathf.Clamp((float?)a["radius"] ?? 50, 1, 60), (bool?)a["nearBuildings"] == true);
                 case "fight": return Fight(Enemy(a));
                 case "eat": return Eat(Need(a, "item"));
                 case "equip": return Equip(Have(Need(a, "item")));
                 case "craft": return Craft(Need(a, "item"), (int?)a["count"] ?? 1);
-                case "repair": return Repair();
+                case "repair": return a["id"] != null ? Fix(Find(a)) : a["radius"] != null ? FixAll(Mathf.Clamp((float)a["radius"], 1, 60)) : Repair();
+                case "chores": return Chores(Mathf.Clamp((float?)a["radius"] ?? 20, 1, 60));
+                case "plan": return Plan(a);
+                case "say": return Say(a);
                 case "transfer": return Transfer(Find(a), (string)a["put"], (string)a["take"], (int?)a["count"] ?? int.MaxValue);
                 case "use": return Use(Find(a), (string)a["item"]);
                 case "build": return Build(a);
@@ -83,11 +86,42 @@ namespace ValheimBot
             return Deep(P.transform.position + fwd * 1.5f);
         }
 
-        IEnumerator Walk(Func<Vector3> goal, Func<bool> there, float timeout = 60)
+        static float Length(List<Vector3> path) { float d = 0; for (int i = 1; i < path.Count; i++) d += Vector3.Distance(path[i - 1], path[i]); return d; }
+
+        // Стена между точками. Смотрим выше мебели, она мешает только встать на неё.
+        static bool Wall(Vector3 a, Vector3 b) => Physics.Linecast(a + Vector3.up * 1.3f, b + Vector3.up * 1.3f, LayerMask.GetMask("piece"));
+
+        // Навмеш привязывает недостижимую цель к ближайшей точке, часто снаружи за стеной, поэтому конец пути проверяем сами.
+        static bool Reaches(Vector3 from, Vector3 to, List<Vector3> path, float within = 2)
+        {
+            if (!Pathfinding.instance.GetPath(from, to, path, Pathfinding.AgentType.HumanoidAvoidWater) || path.Count == 0) return false;
+            var end = path[path.Count - 1];
+            return Flat(end - to) < within && !Wall(end, to);
+        }
+
+        // Закрытая дверь для навмеша — стена. Ищем ту, через которую путь до цели короче всего.
+        static (Door door, Vector3 front)? DoorOnWay(Vector3 from, Vector3 to)
+        {
+            (Door, Vector3)? best = null; float shortest = float.MaxValue;
+            var path = new List<Vector3>();
+            foreach (var door in Around(40).Select(g => g.GetComponent<Door>()).Where(d => d && d.m_nview.GetZDO().GetInt(ZDOVars.s_state) == 0))
+                foreach (var side in new[] { door.transform.forward * 1.3f, door.transform.forward * -1.3f })
+                {
+                    var c = door.transform.position; c.y -= 0.9f; // у двери точка отсчёта в середине высоты
+                    if (!Reaches(from, c + side, path, 1.2f)) continue;
+                    float length = Length(path);
+                    if (length > shortest || !Reaches(c - side, to, path)) continue;
+                    length += Length(path);
+                    if (length < shortest) { shortest = length; best = (door, c + side); }
+                }
+            return best;
+        }
+
+        IEnumerator Walk(Func<Vector3> goal, Func<bool> there, float timeout = 60, bool nearestIsFine = false)
         {
             var path = new List<Vector3>();
-            int i = 0, stuck = 0;
-            float end = Time.time + timeout, replan = 0, check = Time.time + 1.5f, side = 0, sideUntil = 0;
+            int i = 0, stuck = 0, doors = 0;
+            float end = Time.time + timeout, replan = 0, check = Time.time + 0.75f, side = 0, sideUntil = 0;
             var mark = P.transform.position;
             bool running = false;
             while (!there())
@@ -103,6 +137,14 @@ namespace ValheimBot
                     // Навмеш строится только по загруженной местности, поэтому дальний путь идём отрезками.
                     if (way.magnitude > 40) { g = pos + way.normalized * 40; g.y = ZoneSystem.instance.GetGroundHeight(g); }
                     var agent = P.IsSwimming() ? Pathfinding.AgentType.Humanoid : Pathfinding.AgentType.HumanoidAvoidWater;
+                    if (!P.IsSwimming() && doors < 6 && !Reaches(pos, g, path) && DoorOnWay(pos, g) is (Door way1, Vector3 front))
+                    {
+                        doors++;
+                        yield return Walk(() => front, () => Flat(front - P.transform.position) < 0.8f, 40);
+                        if (way1) yield return PassDoor(way1);
+                        replan = 0; mark = P.transform.position; check = Time.time + 0.75f;
+                        continue;
+                    }
                     if (!Pathfinding.instance.GetPath(pos, g, path, agent)) { path.Clear(); path.Add(g); replan = Time.time + 0.5f; }
                     i = 0;
                 }
@@ -112,23 +154,24 @@ namespace ValheimBot
                 next.y = pos.y + 1.6f;
                 Look(next);
                 move = Vector3.forward;
-                run = Flat(goal() - pos) > 6 && P.GetStamina() > P.GetMaxStamina() * (action == "gather" ? 0.6f : running ? 0.1f : 0.4f); // для работы бережём силы
+                run = Flat(goal() - pos) > 6 && P.GetStamina() > P.GetMaxStamina() * (doing == "gather" ? 0.6f : running ? 0.1f : 0.4f); // для работы бережём силы
                 running = run;
                 if (DeepWaterAhead()) { stuck++; if (stuck > 60) throw new Fail($"deep water ahead at {pos}, go around"); }
 
                 if (Time.time > check)
                 {
-                    if (Flat(pos - mark) < 0.7f)
+                    if (Flat(pos - mark) < 0.35f)
                     {
                         stuck++;
-                        if (stuck > 7) throw new Fail($"stuck at {pos}");
+                        if (nearestIsFine && stuck > 1 && Flat(goal() - pos) < 2 && !Wall(pos, goal())) yield break; // точка занята мебелью, ближе не подойти
+                        if (stuck > 14) throw new Fail($"stuck at {pos}");
                         // Закрытая дверь для навмеша — стена, поэтому, упёршись, проверяем, нет ли её рядом.
-                        var door = stuck % 3 == 2 ? ClosedDoor(8) : null;
+                        var door = stuck % 4 == 3 ? ClosedDoor(stuck > 4 ? 8 : 3) : null;
                         if (door) { yield return PassDoor(door); replan = 0; pos = P.transform.position; }
-                        else { jump = true; if (stuck > 1) { side = stuck % 2 == 0 ? 1 : -1; sideUntil = Time.time + 0.8f; } }
+                        else { jump = !P.InShelter(); if (stuck > 1 || !jump) { side = stuck % 2 == 0 ? 1 : -1; sideUntil = Time.time + 0.6f; } }
                     }
                     else if (stuck > 0) stuck--;
-                    mark = pos; check = Time.time + 1.5f;
+                    mark = pos; check = Time.time + 0.75f;
                 }
                 if (Time.time < sideUntil) move = new Vector3(side, 0, 0.3f);
                 yield return null;
@@ -177,7 +220,8 @@ namespace ValheimBot
                 var p = new Vector3(Num(a, "x"), 0, Num(a, "z"));
                 float r = (float?)a["range"] ?? 1.5f, len = Flat(p - P.transform.position);
                 if (len > 1000) throw new Fail("too far, go in steps under 1000 m");
-                yield return Walk(() => { p.y = ZoneSystem.instance.GetGroundHeight(p); return p; }, () => Flat(p - P.transform.position) < r, 30 + len);
+                yield return Walk(() => { p.y = ZoneSystem.instance.GetGroundHeight(p); return p; }, () => Flat(p - P.transform.position) < r, 30 + len, true);
+                if (Flat(p - P.transform.position) >= r) { detail = $"the spot itself is occupied, stopped {Flat(p - P.transform.position):0.0} m from it at {P.transform.position}"; yield break; }
             }
             detail = "arrived at " + P.transform.position;
         }
@@ -331,7 +375,7 @@ namespace ValheimBot
 
         static bool ByHand(GameObject g) => g.GetComponent<ItemDrop>() || g.GetComponent<Pickable>();
 
-        IEnumerator Gather(string item, int count, float radius)
+        IEnumerator Gather(string item, int count, float radius, bool nearBuildings)
         {
             if (!ObjectDB.instance.GetItemPrefab(item)) throw new Fail("unknown item " + item);
             int start = Count(item);
@@ -342,30 +386,30 @@ namespace ValheimBot
                 detail = $"{Count(item) - start}/{count} {item}";
                 if (P.IsEncumbered()) throw new Fail(detail + ", overloaded");
                 var all = Around(60).Where(g => !skip.Contains(g) && Flat(g.transform.position - home) < radius && Yields(g, item)).ToList();
-                var target = all.Where(g => ByHand(g) || ToolFor(g) != null)
+                // Падающий ствол и сам топор ломают стены, поэтому у построек не рубим.
+                var homes = nearBuildings ? new List<Vector3>() : Around(60).Where(g => g.GetComponent<Piece>() is Piece p && p && p.IsPlacedByPlayer()).Select(g => g.transform.position).ToList();
+                bool Risky(GameObject g) => homes.Any(h => Flat(h - g.transform.position) < (g.GetComponent<TreeBase>() ? 18 : 4));
+                var target = all.Where(g => ByHand(g) || ToolFor(g) != null && !Risky(g))
                     .OrderBy(g => Vector3.Distance(g.transform.position, P.transform.position) - (ByHand(g) ? 10 : 0)).FirstOrDefault();
                 if (!target)
                 {
                     yield return Wait(1.5f); // добыча появляется не сразу после падения дерева
                     if (Around(60).Any(g => !skip.Contains(g) && Flat(g.transform.position - home) < radius && Yields(g, item) && ByHand(g))) continue;
+                    if (all.Any(g => ToolFor(g) != null && Risky(g))) throw new Fail($"{detail}: only sources next to buildings are left, working there would damage them; go elsewhere or use nearBuildings=true");
                     throw new Fail(all.Count > 0 ? $"{detail}: {Name(all[0])} is here but no suitable tool" : $"{detail}: no reachable source within {radius} m, explore elsewhere");
                 }
                 string why = null;
-                var one = Take(target);
                 // Неудача с одним источником не отменяет всё действие: пропускаем его и берём следующий.
-                var inner = new Stack<IEnumerator>(); inner.Push(one);
-                while (inner.Count > 0)
-                {
-                    bool more;
-                    try { more = inner.Peek().MoveNext(); } catch (Fail f) { why = f.Message; break; }
-                    if (!more) { inner.Pop(); continue; }
-                    if (inner.Peek().Current is IEnumerator n) inner.Push(n); else yield return null;
-                }
+                yield return Try(() => Take(target), w => why = w);
                 if (why != null) { skip.Add(target); Logger.LogInfo("gather: skip source, " + why); }
                 if (skip.Count > 8) throw new Fail($"{detail}: gave up, last reason: {why}");
             }
             detail = $"{Count(item) - start} {item}";
         }
+
+        // Топор бьёт и по стене на пути, а её износ легко принять за удачный удар.
+        static bool BehindPiece(GameObject g) => Physics.Linecast(P.GetCenterPoint(), Closest(g, P.GetCenterPoint()), out var hit, LayerMask.GetMask("piece"))
+            && !hit.collider.transform.IsChildOf(g.transform);
 
         IEnumerator Take(GameObject g)
         {
@@ -389,17 +433,19 @@ namespace ValheimBot
             float worn = -1, lastSwing = 0;
             for (float end = Time.time + 90; g;)
             {
-                if (Time.time > end || misses > 12) throw new Fail("could not break " + Name(g));
+                if (Time.time > end || misses > 8) throw new Fail("could not break " + Name(g));
                 var w = ToolFor(g) ?? throw new Fail("no tool for " + Name(g));
                 if (P.GetCurrentWeapon() != w) yield return Wield(w);
                 if (!g) yield break;
                 if (w.m_durability != worn) { worn = w.m_durability; misses = 0; }
                 bool close = misses > 2;
-                Func<float, bool> near = gap => !g || (close ? Flat(g.transform.position - P.transform.position) < 1.1f - gap : Dist(g) < Reach(w) - gap);
+                Func<float, bool> near = gap => !g || !BehindPiece(g) && (close ? Flat(g.transform.position - P.transform.position) < 1.1f - gap : Dist(g) < Reach(w) - gap);
                 if (!near(0)) yield return Walk(() => g ? g.transform.position : P.transform.position, () => near(0.2f), 40);
                 else
                 {
-                    Look(close ? g.transform.position + Vector3.up * 0.8f : Closest(g, P.GetCenterPoint()));
+                    var top = g.GetComponentInChildren<Collider>() is Collider body && body ? body.bounds.max.y - 0.1f : float.MaxValue; // пень ниже замаха
+                    var trunk = g.transform.position; trunk.y = Mathf.Min(trunk.y + 0.8f, top);
+                    Look(close ? trunk : Closest(g, P.GetCenterPoint()));
                     Swing();
                     if (attack && w.m_shared.m_useDurability && Time.time - lastSwing > 1) { lastSwing = Time.time; misses++; }
                 }
@@ -568,6 +614,7 @@ namespace ValheimBot
         IEnumerator Build(JObject a)
         {
             string name = Need(a, "piece");
+            if (name == "piece_repair") throw new Fail("use repair id= or repair radius=");
             var pos = new Vector3(Num(a, "x"), (float?)a["y"] ?? P.transform.position.y, Num(a, "z"));
             float rot = (float?)a["rot"] ?? 0;
             var hammer = P.GetInventory().GetAllItems().FirstOrDefault(i => i.m_shared.m_buildPieces

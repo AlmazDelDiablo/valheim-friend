@@ -31,9 +31,9 @@ namespace ValheimBot
         Harmony harmony;
 
         readonly Stack<IEnumerator> stack = new Stack<IEnumerator>();
-        string action = "none", status = "idle", detail = "";
+        string action = "none", doing = "", status = "idle", detail = "";
         float actionStart, actionEnd, lastCommand = -999;
-        bool paused, defending;
+        bool paused, defending, escaping;
 
         // Управление на текущий тик физики, действия заполняют его перед yield.
         Vector3 move; bool run, block, attack, jump, dodge;
@@ -113,10 +113,20 @@ namespace ValheimBot
 
         object Handle(string cmd, JObject a)
         {
-            if (cmd == "state") return State();
+            if (cmd == "state")
+            {
+                if ((bool?)a["listening"] == true) lastCommand = Time.time; // модель на связи, самооборона нужна и без действия
+                return State();
+            }
+            if (cmd == "chat") { var unread = chat.ToArray(); chat.Clear(); return new { ok = true, chat = unread }; }
             if (cmd == "stop") { Finish("stopped", "stop command"); return new { ok = true }; }
             if (P == null) throw new Fail("not in a world yet");
             if (cmd == "nearby") return Nearby(a);
+            if (cmd == "info") return Info();
+            if (cmd == "terrain") return Terrain(a);
+            if (cmd == "map") return Map(a);
+            if (cmd == "say") { Say(a).MoveNext(); return new { ok = true }; } // не прерывает текущее действие
+            if (cmd == "auto") { auto = (bool?)a["on"] ?? throw new Fail("on=true or on=false"); return new { ok = true, auto }; }
             if (cmd == "site") return Site(a);
             if (cmd == "recipes") return Recipes(a);
             if (cmd == "pieces") return Pieces(a);
@@ -126,13 +136,14 @@ namespace ValheimBot
             if (P.IsDead() || P.InCutscene() || P.IsTeleporting()) throw new Fail("player is dead, teleporting or in the intro");
             Finish("stopped", "replaced by " + cmd);
             Begin(cmd, routine);
+            previous = null;
             lastCommand = Time.time;
             return new { ok = true, started = cmd };
         }
 
         void Begin(string name, IEnumerator routine)
         {
-            action = name; status = "running"; detail = ""; actionStart = Time.time;
+            action = doing = name; status = "running"; detail = ""; actionStart = Time.time;
             stack.Push(routine);
         }
 
@@ -140,7 +151,7 @@ namespace ValheimBot
         {
             if (stack.Count == 0) return;
             stack.Clear();
-            defending = false; buildPos = null;
+            defending = escaping = false; buildPos = null;
             if (InventoryGui.IsVisible()) InventoryGui.instance.Hide();
             if (P) Look(LevelWith(P.m_eye.position + P.m_lookDir));
             status = s; detail = d; actionEnd = Time.time;
@@ -153,6 +164,7 @@ namespace ValheimBot
             move = Vector3.zero; run = block = attack = jump = dodge = false;
             if (P.IsDead() || P.IsTeleporting()) return;
             Reflex();
+            Autonomy();
             if (stack.Count == 0) return;
             try
             {
@@ -171,10 +183,15 @@ namespace ValheimBot
         // Самооборона: модель думает секундами, поэтому на напавшего рядом отвечаем сразу, затем продолжаем прежнее дело.
         void Reflex()
         {
-            if (paused || defending || action == "fight" && stack.Count > 0) return;
+            if (paused || defending || doing == "fight" && stack.Count > 0) return;
             if (stack.Count == 0 && Time.time - lastCommand > 300) return; // модель ушла, персонажем играет человек
             var e = Threats(8).FirstOrDefault();
-            if (e == null) return;
+            if (e == null)
+            {
+                if (escaping || !P.GetSEMan().HaveStatusEffect(SEMan.s_statusEffectSmoked) || !Cover.IsUnderRoof(P.GetCenterPoint())) return;
+                if (stack.Count == 0) Begin("escape", Escape()); else stack.Push(Escape());
+                return;
+            }
             if (InventoryGui.IsVisible()) InventoryGui.instance.Hide();
             if (stack.Count == 0) Begin("defend", Defend(e)); else stack.Push(Defend(e));
         }
@@ -182,7 +199,9 @@ namespace ValheimBot
         IEnumerator Defend(Character e)
         {
             defending = true;
+            var before = detail;
             yield return Fight(e);
+            if (stack.Count > 1) detail = before; // бой был посреди другого дела, его итог важнее
             defending = false;
         }
 
@@ -273,6 +292,27 @@ namespace ValheimBot
 
             [HarmonyPatch(typeof(Player), nameof(Player.Message)), HarmonyPostfix]
             static void Message(Player __instance, string msg) { if (__instance == P) I.Remember(msg); }
+
+            [HarmonyPatch(typeof(Player), nameof(Player.GetHoveringPiece)), HarmonyPostfix]
+            static void Aim(Player __instance, ref Piece __result) { if (I.repairing && __instance == P) __result = I.repairing; }
+
+            // Набрано на этом компьютере. Перехватываем сам ввод: по сети такое сообщение не подделать.
+            [HarmonyPatch(typeof(Chat), "InputText"), HarmonyPrefix]
+            static void Typed(Chat __instance)
+            {
+                var text = __instance.m_input.text;
+                if (text.StartsWith("/s ") || text.StartsWith("/w ")) text = text.Substring(3);
+                if (text != "" && text[0] != '/') I.Hear("local", "local", text);
+            }
+
+            // Сюда сообщение приходит уже после проверки чёрного списка. Имя и ID внутри него пишет клиент отправителя, поэтому им не верим.
+            [HarmonyPatch(typeof(Chat), "AddInworldText"), HarmonyPostfix]
+            static void Heard(long senderID, Talker.Type type, string text)
+            {
+                if (type == Talker.Type.Ping || senderID == ZNet.instance.LocalPlayerCharacterID.UserID) return;
+                var who = ZNet.instance.GetPlayerList().FirstOrDefault(p => p.m_characterID.UserID == senderID);
+                I.Hear(who.m_name ?? "unknown", who.m_name == null ? "unknown" : who.m_userInfo.m_id.ToString(), text);
+            }
 
             // Стройка: вместо луча из камеры — точка, которую назвала модель. Остальные проверки места делает игра.
             [HarmonyPatch(typeof(Player), "PieceRayTest"), HarmonyPrefix]

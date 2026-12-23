@@ -16,6 +16,14 @@ namespace ValheimBot
         }
         string MessagesSince(float t) => string.Join("; ", messages.Where(m => m.t >= t).Select(m => m.text).Distinct());
 
+        // Непрочитанное из чата, команда chat отдаёт и очищает.
+        readonly List<object> chat = new List<object>();
+        void Hear(string name, string id, string text)
+        {
+            chat.Add(new { from = name, id, text = Localization.instance.Localize(text) });
+            if (chat.Count > 30) chat.RemoveAt(0);
+        }
+
         static float R(float v) => (float)Math.Round(v, 1);
         static float[] V(Vector3 v) => new[] { (float)Math.Round(v.x, 2), (float)Math.Round(v.y, 2), (float)Math.Round(v.z, 2) };
         static string Name(GameObject g) => Utils.GetPrefabName(g);
@@ -26,8 +34,8 @@ namespace ValheimBot
         object State()
         {
             var act = new { name = action, status, detail, seconds = R((stack.Count > 0 ? Time.time : actionEnd) - actionStart), defending };
-            if (P == null) return new { ok = true, ready = false, where = FejdStartup.instance ? "main menu" : "loading or respawning", action = act };
             var env = EnvMan.instance;
+            if (P == null) return new { ok = true, ready = false, where = FejdStartup.instance ? "main menu" : "loading or respawning", chat, action = act };
             return new
             {
                 ok = true,
@@ -36,21 +44,21 @@ namespace ValheimBot
                 hp = R(P.GetHealth()), maxHp = R(P.GetMaxHealth()), stamina = R(P.GetStamina()), maxStamina = R(P.GetMaxStamina()),
                 pos = V(P.transform.position), biome = P.GetCurrentBiome().ToString(),
                 day = env.GetDay(), time = env.GetDayFraction().ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + (EnvMan.IsNight() ? " night" : " day"),
-                sheltered = P.InShelter(), swimming = P.IsSwimming(),
+                sheltered = P.InShelter(), cover = Percent(P.m_coverPercentage) + "%", swimming = P.IsSwimming(), weather = env.GetCurrentEnvironment()?.m_name, raining = EnvMan.IsWet() ? true : (bool?)null, cold = EnvMan.IsCold() || EnvMan.IsFreezing() ? true : (bool?)null, comfort = P.GetComfortLevel(),
                 effects = P.GetSEMan().GetStatusEffects().Select(s => Localization.instance.Localize(s.m_name)).ToArray(),
                 food = P.GetFoods().Select(f => new { name = f.m_name, minutesLeft = R(f.m_time / 60) }).ToArray(),
                 weight = R(P.GetInventory().GetTotalWeight()), maxWeight = R(P.GetMaxCarryWeight()),
                 freeSlots = P.GetInventory().GetEmptySlots(),
                 inventory = P.GetInventory().GetAllItems().Select(Item).ToArray(),
-                threats = Threats(25).Select(e => new { id = Id(e.gameObject), name = Name(e.gameObject), dist = R(Dist(e.gameObject)), hp = R(e.GetHealth()) }).ToArray(),
+                threats = Threats(25).Select(e => new { id = Id(e.gameObject), name = Name(e.gameObject), dist = R(Dist(e.gameObject)), hp = R(e.GetHealth()), maxHp = R(e.GetMaxHealth()), stars = e.GetLevel() > 1 ? e.GetLevel() - 1 : (int?)null }).ToArray(),
                 messages = messages.Where(m => Time.time - m.t < 60).Select(m => m.text).ToArray(),
-                action = act
+                chat, auto, action = act, previous
             };
         }
 
         static object Item(ItemDrop.ItemData i) => new
         {
-            name = Name(i), count = i.m_stack, equipped = i.m_equipped ? true : (bool?)null,
+            name = Name(i), count = i.m_stack, quality = i.m_quality > 1 ? i.m_quality : (int?)null, equipped = i.m_equipped ? true : (bool?)null,
             food = i.m_shared.m_food > 0 ? R(i.m_shared.m_food) : (float?)null,
             durability = i.m_shared.m_useDurability ? Mathf.RoundToInt(i.GetDurabilityPercentage() * 100) + "%" : null
         };
@@ -92,8 +100,9 @@ namespace ValheimBot
             if (g.GetComponent<TreeBase>()) return "tree";
             if (g.GetComponent<TreeLog>()) return "log";
             if (g.GetComponent<MineRock>() || g.GetComponent<MineRock5>()) return "rock";
+            if (g.GetComponent<Plant>()) return "plant";
             if (g.GetComponent<Destructible>() is Destructible d && d) return d.m_destructibleType == DestructibleType.Tree ? "tree" : "destructible";
-            return null;
+            return g.GetComponentInChildren<Hoverable>() != null ? "interactive" : null;
         }
 
         // Дальних существ показываем, только если до них есть прямая видимость, чтобы бот не знал лишнего.
@@ -108,23 +117,26 @@ namespace ValheimBot
         {
             float radius = Mathf.Clamp((float?)a["radius"] ?? 40, 1, 60);
             string kind = (string)a["kind"], name = (string)a["name"];
-            int each = kind != null || name != null ? 15 : 2;
+            bool damaged = (bool?)a["damaged"] == true;
+            int each = Mathf.Clamp((int?)a["limit"] ?? (kind != null || name != null || damaged ? 15 : 2), 1, 100);
             var groups = Around(radius).Select(g => (g, kind: Kind(g)))
-                .Where(x => x.kind != null && (kind == null || x.kind == kind) && (name == null || Name(x.g) == name) && Seen(x.g))
+                .Where(x => x.kind != null && (kind == null || x.kind == kind) && (name == null || Name(x.g) == name) && (!damaged || Broken(x.g)) && Seen(x.g))
                 .GroupBy(x => (x.kind, name: Name(x.g))).OrderBy(x => x.Key.kind)
                 .Select(x => new
                 {
                     x.Key.kind, x.Key.name, count = x.Count(),
+                    damaged = x.Count(o => Broken(o.g)) is int broken && broken > 0 ? broken : (int?)null,
                     nearest = x.OrderBy(o => Flat(o.g.transform.position - P.transform.position)).Take(each).Select(o => new
                     {
                         id = Id(o.g), dist = R(Flat(o.g.transform.position - P.transform.position)), pos = V(o.g.transform.position),
                         rot = o.kind == "piece" || o.kind == "door" ? Mathf.RoundToInt(o.g.transform.eulerAngles.y) : (int?)null,
-                        open = o.g.GetComponent<Door>() is Door door && door ? door.m_nview.GetZDO().GetInt(ZDOVars.s_state) != 0 : (bool?)null,
-                        hp = o.g.GetComponent<Character>() is Character c && c ? R(c.GetHealth()) : (float?)null,
-                        stack = o.g.GetComponent<ItemDrop>() is ItemDrop i && i ? i.m_itemData.m_stack : (int?)null
+                        about = Details(o.g)
                     }).ToArray()
                 }).ToArray();
-            return new { ok = true, me = V(P.transform.position), radius, groups };
+            // Входы в подземелья и руины — не сетевые объекты, поэтому отдельным списком.
+            var places = Location.s_allLocations.Where(l => l && Flat(l.transform.position - P.transform.position) < radius + l.m_exteriorRadius)
+                .Select(l => new { name = Name(l.gameObject), pos = V(l.transform.position), radius = l.m_exteriorRadius, dungeon = l.m_hasInterior, noBuild = l.m_noBuild }).ToArray();
+            return new { ok = true, me = V(P.transform.position), radius, places, groups };
         }
 
         // Ровные места без деревьев и камней: на глаз модель их по списку объектов не найдёт.
@@ -179,7 +191,7 @@ namespace ValheimBot
             {
                 ok = true,
                 pieces = table.m_pieces.Select(g => g.GetComponent<Piece>())
-                    .Where(p => p && p.m_enabled && P.m_knownRecipes.Contains(p.m_name) && (one == null || p.name == one))
+                    .Where(p => p && p.m_enabled && !p.m_repairPiece && P.m_knownRecipes.Contains(p.m_name) && (one == null || p.name == one))
                     .Select(p =>
                     {
                         var snaps = new List<Transform>();

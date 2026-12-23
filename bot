@@ -2,19 +2,21 @@
 """Клиент плагина: ./bot КОМАНДА ключ=значение ... Каждый вызов пишется в logs/ДАТА.jsonl.
 
 ./bot state | nearby | goto | gather | fight | ... — список в CLAUDE.md
-./bot wait [timeout=90]  — ждать конца действия; вернётся раньше, если стало опасно
+./bot wait [timeout=90]  — ждать конца действия; вернётся раньше, если стало опасно или написал хозяин
+./bot listen [timeout=3600] — ждать слов хозяина, даже когда действия нет
 why="..."                — причина решения, только для журнала
 """
 import datetime, json, pathlib, shutil, sys, time, urllib.error, urllib.request
 
 URL = "http://127.0.0.1:28770/"
 ROOT = pathlib.Path(__file__).resolve().parent
+OWNERS = ROOT / "players.txt"  # ID тех, кого бот слушается, по одному в строке; всё после # — комментарий
 
 
 def value(text):
     try:
         v = json.loads(text)
-        return v if isinstance(v, (int, float, bool)) else text
+        return v if isinstance(v, (int, float, bool, list)) else text
     except ValueError:
         return text
 
@@ -35,11 +37,24 @@ def call(cmd, args=None):
         return {"ok": False, "error": f"игра не отвечает ({e}); запущена ли она через ./play.sh?"}
 
 
-def wake(first, now):
+def owners():
+    lines = OWNERS.read_text().splitlines() if OWNERS.exists() else []
+    return {"local"} | {i for line in lines if (i := line.split("#")[0].strip())}
+
+
+def mark(result, ids):
+    for m in result.get("chat", []):
+        m["owner"] = m["id"] in ids
+    return result
+
+
+def wake(first, now, listen=False):
     """Почему пора перестать ждать: действие кончилось или нужна реакция модели."""
     if not now.get("ok"):
         return "error"
-    if now["action"]["status"] != "running":
+    if any(m.get("owner") for m in now.get("chat", [])):
+        return "chat"
+    if now["action"]["status"] != "running" and not listen:
         return "action finished"
     if not now.get("ready"):
         return "player is dead or not in control"
@@ -48,15 +63,19 @@ def wake(first, now):
     return None
 
 
-def wait(timeout):
+def wait(timeout, listen=False):
     end = time.time() + timeout
-    first = now = call("state")
-    while not (reason := wake(first, now)):
+    ids = owners()
+    look = lambda: mark(call("state", {"listening": True}), ids)
+    first = now = look()
+    while not (reason := wake(first, now, listen)):
         if time.time() > end:
             reason = "still running"
             break
         time.sleep(0.5)
-        now = call("state")
+        now = look()
+    if reason == "chat":  # забираем прочитанное, иначе следующий wait сразу вернётся с тем же
+        now["chat"] = mark(call("chat"), ids).get("chat", now["chat"])
     return {"wake": reason, **now}
 
 
@@ -65,7 +84,11 @@ def main():
         sys.exit(__doc__)
     cmd, args = sys.argv[1], parse(sys.argv[2:])
     why = args.pop("why", None)
-    result = wait(args.get("timeout", 90)) if cmd == "wait" else call(cmd, args)
+    if cmd in ("wait", "listen"):
+        listen = cmd == "listen"
+        result = wait(args.get("timeout", 3600 if listen else 90), listen)
+    else:
+        result = mark(call(cmd, args), owners())
     log = ROOT / "logs"
     log.mkdir(exist_ok=True)
     now = datetime.datetime.now()
