@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Клиент плагина: ./bot КОМАНДА ключ=значение ... Каждый вызов пишется в logs/ДАТА.jsonl.
+
+./bot state | nearby | goto | gather | fight | ... — список в CLAUDE.md
+./bot wait [timeout=90]  — ждать конца действия; вернётся раньше, если стало опасно
+why="..."                — причина решения, только для журнала
+"""
+import datetime, json, pathlib, shutil, sys, time, urllib.error, urllib.request
+
+URL = "http://127.0.0.1:28770/"
+ROOT = pathlib.Path(__file__).resolve().parent
+
+
+def value(text):
+    try:
+        v = json.loads(text)
+        return v if isinstance(v, (int, float, bool)) else text
+    except ValueError:
+        return text
+
+
+def parse(args):
+    bad = [a for a in args if "=" not in a]
+    if bad:
+        sys.exit(f"нужно ключ=значение, а не {bad[0]!r}")
+    return {k: value(v) for k, v in (a.split("=", 1) for a in args)}
+
+
+def call(cmd, args=None):
+    req = urllib.request.Request(URL + cmd, json.dumps(args or {}).encode(), {"X-Valheim-Bot": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except (urllib.error.URLError, OSError) as e:
+        return {"ok": False, "error": f"игра не отвечает ({e}); запущена ли она через ./play.sh?"}
+
+
+def wake(first, now):
+    """Почему пора перестать ждать: действие кончилось или нужна реакция модели."""
+    if not now.get("ok"):
+        return "error"
+    if now["action"]["status"] != "running":
+        return "action finished"
+    if not now.get("ready"):
+        return "player is dead or not in control"
+    if now["hp"] < 0.5 * now["maxHp"] and now["hp"] < first.get("hp", 0) - 5:
+        return "losing health"
+    return None
+
+
+def wait(timeout):
+    end = time.time() + timeout
+    first = now = call("state")
+    while not (reason := wake(first, now)):
+        if time.time() > end:
+            reason = "still running"
+            break
+        time.sleep(0.5)
+        now = call("state")
+    return {"wake": reason, **now}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        sys.exit(__doc__)
+    cmd, args = sys.argv[1], parse(sys.argv[2:])
+    why = args.pop("why", None)
+    result = wait(args.get("timeout", 90)) if cmd == "wait" else call(cmd, args)
+    log = ROOT / "logs"
+    log.mkdir(exist_ok=True)
+    now = datetime.datetime.now()
+    if cmd == "screenshot" and result.get("ok"):
+        result["path"] = shutil.copy(result["path"], log / f"{now:%Y-%m-%d_%H-%M-%S}.png")
+    with open(log / f"{now:%Y-%m-%d}.jsonl", "a") as f:
+        f.write(json.dumps({"time": f"{now:%H:%M:%S}", "cmd": cmd, "args": args, "why": why, "result": result}, ensure_ascii=False, default=str) + "\n")
+    print(json.dumps(result, ensure_ascii=False, default=str))
+    sys.exit(0 if result.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

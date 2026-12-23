@@ -1,0 +1,7 @@
+bin/
+obj/
+/logs/
+/notes.md
+__pycache__/
+/idea-v1.md
+.claude/settings.local.json

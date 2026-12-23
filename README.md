@@ -1,8 +1,25 @@
 # Valheim Friend
-Autonomus Valheim companion.
+
+Autonomous Valheim companion.
 
 2 layers of actions:
-1. Fast: local scripts for basic character control, fighting, etc.
-2. Slow: AI-based reasoning for human-like interactions and behaviors.
+1. Fast: a local BepInEx plugin does character control, fighting, gathering and building.
+2. Slow: Claude Code decides what to do and why.
 
 This is an experimental project, nothing really interesting here (yet).
+
+## Как запустить
+
+Нужны Linux, Steam-версия Valheim, podman, Python 3 и Claude Code.
+
+1. Сделай копию своих миров и персонажей.
+2. Распакуй [BepInExPack Valheim](https://thunderstore.io/c/valheim/p/denikson/BepInExPack_Valheim/) в папку игры. Если игра не в `~/.local/share/Steam/steamapps/common/Valheim`, задай `VALHEIM_DIR`.
+3. `./build.sh` — собрать и установить плагин.
+4. `./play.sh` — открыть игру в отдельном тестовом мире `ClaudePoC` персонажем `Claude`. Steam должен быть запущен. Обычный запуск из Steam остаётся без модов.
+5. В другом терминале: `claude "Играй: построй дом"`. При первом запуске подтверди доверие к папке.
+
+**F8** в игре забирает управление у бота и возвращает его. Журнал решений и скриншоты — в `logs/`.
+
+Плагин слушает только `127.0.0.1:28770`. Любая программа на этом компьютере может управлять ботом, пока игра запущена через `play.sh`.
+
+Приёмы управления персонажем подсмотрены в [valheim-cli](https://github.com/swear01/valheim-cli) (MIT).
