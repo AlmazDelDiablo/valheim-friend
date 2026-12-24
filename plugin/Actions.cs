@@ -16,7 +16,7 @@ namespace ValheimBot
             switch (cmd)
             {
                 case "goto": return Goto(a);
-                case "gather": return Gather(Need(a, "item"), (int?)a["count"] ?? 1, Mathf.Clamp((float?)a["radius"] ?? 50, 1, 60), (bool?)a["nearBuildings"] == true);
+                case "gather": return a["id"] != null ? Take(Find(a)) : Gather(Need(a, "item"), (int?)a["count"] ?? 1, Mathf.Clamp((float?)a["radius"] ?? 50, 1, 60), (bool?)a["nearBuildings"] == true);
                 case "fight": return Fight(Enemy(a));
                 case "eat": return Eat(Need(a, "item"));
                 case "equip": return Equip(Have(Need(a, "item")));
@@ -28,7 +28,7 @@ namespace ValheimBot
                 case "transfer": return Transfer(Find(a), (string)a["put"], (string)a["take"], (int?)a["count"] ?? int.MaxValue);
                 case "use": return Use(Find(a), (string)a["item"]);
                 case "build": return Build(a);
-                case "look": return Turn(a["id"] != null ? Find(a).transform.position : new Vector3(Num(a, "x"), 0, Num(a, "z")));
+                case "look": return Turn(a["id"] != null ? Find(a).transform.position : new Vector3(Num(a, "x"), (float?)a["y"] ?? 0, Num(a, "z")), a["y"] != null);
                 case "remove": return Remove(Find(a));
                 default: return null;
             }
@@ -79,6 +79,21 @@ namespace ValheimBot
         static bool Deep(Vector3 at) => ZoneSystem.instance.GetGroundHeight(at, out var h) && h < ZoneSystem.instance.m_waterLevel - 1.2f
             && P.transform.position.y < ZoneSystem.instance.m_waterLevel + 1.5f; // выше воды — мост или пристань
 
+        static bool Burns(Vector3 at) => EffectArea.IsPointInsideArea(at + Vector3.up * 0.5f, EffectArea.Type.Burning, 0.45f);
+
+        // Когда пути нет и бот идёт напрямик, на дороге может оказаться очаг: сворачиваем в ближайшую сторону, где не горит.
+        void SkirtFire()
+        {
+            if (move == Vector3.zero || !Burns(P.transform.position + P.m_lookYaw * move.normalized * 0.6f)) return;
+            foreach (var turn in new[] { 40, -40, 80, -80, 120, -120, 180 })
+            {
+                var way = Quaternion.Euler(0, turn, 0) * move.normalized;
+                if (Burns(P.transform.position + P.m_lookYaw * way * 0.6f)) continue;
+                move = way; run = false;
+                return;
+            }
+        }
+
         bool DeepWaterAhead()
         {
             if (move == Vector3.zero || P.IsSwimming()) return false;
@@ -99,6 +114,14 @@ namespace ValheimBot
             return Flat(end - to) < within && !Wall(end, to);
         }
 
+        // Середина закрытой створки у пола: точка отсчёта у одних дверей в центре, у других в углу.
+        static Vector3 Doorway(Door d)
+        {
+            var c = d.GetComponentsInChildren<Collider>().Where(x => x.enabled && !x.isTrigger).Select(x => x.bounds).DefaultIfEmpty(new Bounds(d.transform.position, Vector3.zero))
+                .Aggregate((x, y) => { x.Encapsulate(y); return x; });
+            return new Vector3(c.center.x, c.min.y + 0.1f, c.center.z);
+        }
+
         // Закрытая дверь для навмеша — стена. Ищем ту, через которую путь до цели короче всего.
         static (Door door, Vector3 front)? DoorOnWay(Vector3 from, Vector3 to, float shortest = float.MaxValue, float within = 2)
         {
@@ -108,7 +131,7 @@ namespace ValheimBot
             foreach (var door in Around(40).Select(g => g.GetComponent<Door>()).Where(d => d && d.m_nview.GetZDO().GetInt(ZDOVars.s_state) == 0))
                 foreach (var side in new[] { door.transform.forward * 1.3f, door.transform.forward * -1.3f })
                 {
-                    var c = door.transform.position; c.y -= 0.9f; // у двери точка отсчёта в середине высоты
+                    var c = Doorway(door);
                     if (!Reaches(from, c + side, path, 1.2f)) continue;
                     float length = Length(path);
                     if (length > shortest || !Reaches(c - side, to, path, within)) continue;
@@ -118,10 +141,25 @@ namespace ValheimBot
             return best;
         }
 
+        // Проснувшись на кровати, бот стоит вне карты проходов. Ищем рядом пол, с которого дорога к цели есть.
+        static Vector3? FloorNear(Vector3 pos, Vector3 goal)
+        {
+            var path = new List<Vector3>();
+            foreach (var r in new[] { 1f, 1.5f, 2f, 2.5f, 3f })
+                for (int i = 0; i < 12; i++)
+                {
+                    var at = pos + Quaternion.Euler(0, i * 30, 0) * Vector3.forward * r;
+                    if (Wall(pos, at) || Burns(at)) continue;
+                    if (Reaches(at, goal, path) || DoorOnWay(at, goal) != null) return at;
+                }
+            return null;
+        }
+
         IEnumerator Walk(Func<Vector3> goal, Func<bool> there, float timeout = 60, bool nearestIsFine = false)
         {
             var path = new List<Vector3>();
             int i = 0, stuck = 0, doors = 0, shore = 0;
+            bool steppedDown = false;
             float end = Time.time + timeout, replan = 0, check = Time.time + 0.75f, side = 0, sideUntil = 0;
             var mark = P.transform.position;
             var camp = mark; float campSince = Time.time, tick = Time.time;
@@ -129,7 +167,7 @@ namespace ValheimBot
             {
                 var pos = P.transform.position;
                 // Прыжки у стены выглядят как движение, поэтому отдельно следим, что за 10 секунд ушли хотя бы на 3 метра.
-                if (Flat(pos - camp) > 3 || Time.time - tick > 1) { camp = pos; campSince = Time.time; }
+                if (Vector3.Distance(pos, camp) > 3 || Time.time - tick > 1) { camp = pos; campSince = Time.time; }
                 tick = Time.time;
                 if (Time.time - campSince > 10) throw new Fail($"no progress for 10 s at {pos}, {Flat(goal() - pos):0} m from the goal: no way in from here");
                 if (Time.time > end) throw new Fail($"did not arrive in {timeout:0} s, now at {pos}");
@@ -148,6 +186,12 @@ namespace ValheimBot
                         yield return Walk(() => front, () => Flat(front - P.transform.position) < 0.8f, 40);
                         if (way1) yield return PassDoor(way1);
                         replan = 0; mark = P.transform.position; check = Time.time + 0.75f;
+                        continue;
+                    }
+                    if (!reached && !steppedDown && P.InShelter() && FloorNear(pos, g) is Vector3 floor)
+                    {
+                        steppedDown = true; replan = 0;
+                        yield return Straight(floor, 3);
                         continue;
                     }
                     if (!Pathfinding.instance.GetPath(pos, g, path, agent)) { path.Clear(); path.Add(g); replan = Time.time + 0.5f; }
@@ -170,7 +214,7 @@ namespace ValheimBot
                     if (Flat(pos - mark) < 0.35f)
                     {
                         stuck++;
-                        if (nearestIsFine && stuck > 1 && Flat(goal() - pos) < 2 && !Wall(pos, goal())) yield break; // точка занята мебелью, ближе не подойти
+                        if (nearestIsFine && stuck > 1 && Flat(goal() - pos) < 2 && Mathf.Abs(goal().y - pos.y) < 2 && !Wall(pos, goal())) yield break; // точка занята мебелью, ближе не подойти
                         if (stuck > 14) throw new Fail($"stuck at {pos}");
                         // Закрытая дверь для навмеша — стена, поэтому, упёршись, проверяем, нет ли её рядом.
                         var door = stuck % 4 == 3 ? ClosedDoor(stuck > 4 ? 8 : 3) : null;
@@ -190,7 +234,7 @@ namespace ValheimBot
 
         IEnumerator PassDoor(Door door)
         {
-            var c = door.transform.position;
+            var c = Doorway(door);
             var side = door.transform.forward * Mathf.Sign(Vector3.Dot(door.transform.forward, P.transform.position - c));
             yield return Straight(c + side * 1.2f, 4);
             Look(LevelWith(c));
@@ -212,7 +256,7 @@ namespace ValheimBot
             }
         }
 
-        IEnumerator Turn(Vector3 at) { Look(LevelWith(at)); yield return Wait(0.5f); }
+        IEnumerator Turn(Vector3 at, bool tilt = false) { Look(tilt ? at : LevelWith(at)); yield return Wait(0.5f); }
 
         IEnumerator Goto(JObject a)
         {
@@ -224,10 +268,12 @@ namespace ValheimBot
             }
             else
             {
-                var p = new Vector3(Num(a, "x"), 0, Num(a, "z"));
+                float? y = (float?)a["y"];
+                var p = new Vector3(Num(a, "x"), y ?? 0, Num(a, "z"));
                 float r = (float?)a["range"] ?? 1.5f, len = Flat(p - P.transform.position);
                 if (len > 1000) throw new Fail("too far, go in steps under 1000 m");
-                yield return Walk(() => { p.y = ZoneSystem.instance.GetGroundHeight(p); return p; }, () => Flat(p - P.transform.position) < r, 30 + len, true);
+                yield return Walk(() => { p.y = y ?? ZoneSystem.instance.GetGroundHeight(p); return p; },
+                    () => Flat(p - P.transform.position) < r && (y == null || Mathf.Abs(p.y - P.transform.position.y) < 1), (y == null ? 30 : 60) + len, true);
                 if (Flat(p - P.transform.position) >= r) { detail = $"the spot itself is occupied, stopped {Flat(p - P.transform.position):0.0} m from it at {P.transform.position}"; yield break; }
             }
             detail = "arrived at " + P.transform.position;
@@ -445,6 +491,7 @@ namespace ValheimBot
 
         IEnumerator Take(GameObject g)
         {
+            if (!g) yield break; // предмет мог подобраться сам, пока до него дошла очередь
             if (ByHand(g))
             {
                 yield return Walk(() => g ? g.transform.position : P.transform.position, () => !g || Dist(g) < 1.7f, 40);
@@ -460,17 +507,19 @@ namespace ValheimBot
                 }
                 yield break;
             }
-            // Попадание видно по износу инструмента. После промахов идём к стволу вплотную: у тонких деревьев коллайдер шире кроны.
+            // Попадание видно по прочности цели: износ не годится, топор тупится и о стену. У жил прочность у каждого куска своя, там смотрим на износ. После промахов идём к стволу вплотную: у тонких деревьев коллайдер шире кроны.
             int misses = 0;
             float worn = -1, lastSwing = 0;
+            bool rock = g.GetComponent<MineRock>() || g.GetComponent<MineRock5>();
             for (float end = Time.time + 90; g;)
             {
                 if (Time.time > end || misses > 8) throw new Fail("could not break " + Name(g));
                 var w = ToolFor(g) ?? throw new Fail("no tool for " + Name(g));
                 if (P.GetCurrentWeapon() != w) yield return Wield(w);
                 if (!g) yield break;
-                if (w.m_durability != worn) { worn = w.m_durability; misses = 0; }
-                bool close = misses > 2;
+                float mark = rock ? w.m_durability : g.GetComponent<ZNetView>().GetZDO().GetFloat(ZDOVars.s_health, -1);
+                if (mark != worn) { worn = mark; misses = 0; }
+                bool close = misses > 2 && !g.GetComponent<TreeLog>(); // бревно лежит наклонно, под его серединой до него не достать
                 Func<float, bool> near = gap => !g || !BehindPiece(g) && (close ? Flat(g.transform.position - P.transform.position) < 1.1f - gap : Dist(g) < Reach(w) - gap);
                 if (!near(0)) yield return Walk(() => g ? g.transform.position : P.transform.position, () => near(0.2f), 40);
                 else
@@ -591,26 +640,35 @@ namespace ValheimBot
         Vector3? buildPos, placedAt;
         bool buildExact, buildSnap;
 
+        // Фонари, знамёна и люстры игра разрешает вешать только на стену или потолок.
+        static bool Hangs() => P.m_placementGhost && P.m_placementGhost.GetComponent<Piece>() is Piece p && (p.m_notOnFloor || p.m_inCeilingOnly);
+
         bool BuildRay(out Vector3 point, out Vector3 normal, out Piece piece, out Heightmap heightmap)
         {
             var pos = buildPos.Value;
             point = pos; normal = Vector3.up; piece = null; heightmap = null;
-            float up = buildExact ? 0.3f : 2.2f, down = buildExact ? 1f : 6f;
-            if (Physics.Raycast(pos + Vector3.up * up, Vector3.down, out var hit, down, P.m_placeRayMask))
+            bool ground = P.m_placementGhost && P.m_placementGhost.GetComponent<Piece>().m_groundPiece; // мотыга: земля может быть и выше заданной высоты
+            float up = ground ? 9f : buildExact ? 0.3f : 2.2f, down = ground ? 18f : buildExact ? 1f : 6f;
+            var eye = P.m_eye.position;
+            bool hangs = Hangs();
+            if (hangs ? Physics.Raycast(eye, pos - eye, out var hit, Vector3.Distance(eye, pos) + 1, P.m_placeRayMask)
+                : Physics.Raycast(pos + Vector3.up * up, Vector3.down, out hit, down, ground ? LayerMask.GetMask("terrain") : P.m_placeRayMask))
             {
                 point = hit.point; normal = hit.normal;
                 piece = hit.collider.GetComponentInParent<Piece>();
                 heightmap = hit.collider.GetComponent<Heightmap>();
+                // Стекло ничего не держит, но рядом с ним строить можно: опору от соседей посчитает сама игра.
+                if (buildExact && !hangs && piece && piece.GetComponent<WearNTear>() is WearNTear w && w && !w.m_supports) { point = pos; normal = Vector3.up; piece = null; }
             }
-            else if (!buildExact) return false;
-            return Vector3.Distance(P.m_eye.position, buildExact ? pos : point) < P.m_maxPlaceDistance + 1;
+            else if (!buildExact || hangs) return false;
+            return Vector3.Distance(P.m_eye.position, buildExact && !hangs ? pos : point) < P.m_maxPlaceDistance + 1;
         }
 
         // Высота задана явно: ставим деталь в точку, прилипание к соседям — как в игре, до 0,5 м.
         void AdjustGhost()
         {
             var ghost = P.m_placementGhost;
-            if (!ghost || !buildExact || P.m_placementStatus != Player.PlacementStatus.Valid && P.m_placementStatus != Player.PlacementStatus.BlockedbyPlayer) return;
+            if (!ghost || !buildExact || Hangs() || P.m_placementStatus != Player.PlacementStatus.Valid && P.m_placementStatus != Player.PlacementStatus.BlockedbyPlayer) return;
             ghost.transform.position = buildPos.Value;
             var near = new List<Piece>();
             if (buildSnap && P.FindClosestSnapPoints(ghost.transform, 0.5f, out var mine, out var other, near))

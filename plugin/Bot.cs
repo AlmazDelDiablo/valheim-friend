@@ -97,7 +97,7 @@ namespace ValheimBot
                 if (paused) Finish("stopped", "player took control with F8");
                 P?.Message(MessageHud.MessageType.Center, paused ? "Бот остановлен (F8 вернёт управление)" : "Бот снова может управлять");
             }
-            if (stack.Count > 0 && (P == null || P.IsDead())) Finish("failed", P == null ? "left the world" : "player died, killed by " + (P.m_lastHit?.GetAttacker() is Character k && k ? Name(k.gameObject) : "environment"));
+            if (stack.Count > 0 && (P == null || P.IsDead())) Finish("failed", P == null ? "left the world" : "player died, killed by " + (P.m_lastHit?.GetAttacker() is Character k && k ? Name(k.gameObject) : P.m_lastHit?.m_hitType.ToString() ?? "environment"));
             while (jobs.TryDequeue(out var j))
             {
                 try
@@ -154,7 +154,7 @@ namespace ValheimBot
             stack.Clear();
             defending = escaping = false; buildPos = null; ahead.Clear();
             if (InventoryGui.IsVisible()) InventoryGui.instance.Hide();
-            if (P) Look(LevelWith(P.m_eye.position + P.m_lookDir));
+            if (P && action != "look") Look(LevelWith(P.m_eye.position + P.m_lookDir));
             status = s; detail = d; actionEnd = Time.time;
             Logger.LogInfo($"{action}: {s} {d}");
         }
@@ -179,6 +179,7 @@ namespace ValheimBot
             }
             catch (Fail e) { Finish("failed", e.Message); }
             catch (Exception e) { Logger.LogError(e); Finish("failed", e.GetType().Name + ": " + e.Message); }
+            SkirtFire();
         }
 
         // Самооборона: модель думает секундами, поэтому на напавшего рядом отвечаем сразу, затем продолжаем прежнее дело.
@@ -208,12 +209,14 @@ namespace ValheimBot
 
         IEnumerator Screenshot(Job j)
         {
+            bool clean = (bool?)j.Args["hud"] == false, was = Hud.instance && Hud.instance.m_userHidden;
+            if (clean && Hud.instance) { Hud.instance.m_userHidden = true; yield return new WaitForSeconds(0.3f); }
             yield return new WaitForEndOfFrame();
             Texture2D full = null, small = null; RenderTexture rt = null; var prev = RenderTexture.active;
             try
             {
                 full = ScreenCapture.CaptureScreenshotAsTexture();
-                int w = Math.Min(1280, full.width), h = full.height * w / full.width;
+                int w = Math.Min(clean ? 1920 : 1280, full.width), h = full.height * w / full.width;
                 rt = RenderTexture.GetTemporary(w, h, 0);
                 Graphics.Blit(full, rt);
                 RenderTexture.active = rt;
@@ -231,6 +234,7 @@ namespace ValheimBot
                 if (rt) RenderTexture.ReleaseTemporary(rt);
                 if (full) Destroy(full);
                 if (small) Destroy(small);
+                if (clean && Hud.instance) Hud.instance.m_userHidden = was;
                 j.Done.Set();
             }
         }
